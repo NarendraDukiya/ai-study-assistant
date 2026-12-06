@@ -4,6 +4,11 @@
     uv run python -m eval.run_eval --name vector-baseline                    # + answers + judge
     uv run python -m eval.run_eval --name smoke --limit 10                   # first 10 questions
     uv run python -m eval.run_eval --name agent-v1 --provider gemini --agent # agent mode (tools)
+    uv run python -m eval.run_eval --name agent-v1 ... --resume eval/results/<file>.json
+
+A free Gemini model allows ~500 requests a day. A run stops (and saves what it has) at the
+first daily-quota error; --resume continues it later, re-running only unfinished questions.
+--judge-model puts the judge on another model, which has its own quota.
 
 Writes eval/results/<timestamp>_<name>.json (config, summary, one row per question) and prints
 a summary table.
@@ -221,6 +226,18 @@ def summarize(rows: list[dict], retrieval_only: bool) -> dict:
     return s
 
 
+def finished(row: dict, judged: bool) -> bool:
+    """Done for --resume: no error, and judged if the run uses a judge and the row needs one."""
+    if "error" in row:
+        return False
+    return not judged or "judge" not in row or row["judge"].get("correctness") != "error"
+
+
+def daily_quota_hit(row: dict) -> bool:
+    text = row.get("error", "") + row.get("judge", {}).get("reason", "")
+    return "PerDay" in text
+
+
 def fmt(v) -> str:
     if isinstance(v, float):
         return f"{v:.3f}" if v < 10 else f"{v:.0f}"
@@ -243,6 +260,8 @@ def main() -> None:
     ap.add_argument("--limit", type=int, help="only the first N questions")
     ap.add_argument("--ids", nargs="*", help="only these ids, e.g. q001 q081")
     ap.add_argument("--agent", action="store_true", help="agent mode: the LLM can call tools")
+    ap.add_argument("--judge-model", help="Gemini model for the judge (default: GEMINI_MODEL)")
+    ap.add_argument("--resume", type=Path, help="earlier result file to continue")
     args = ap.parse_args()
     if args.agent and args.retrieval_only:
         raise SystemExit("--agent needs answers; drop --retrieval-only")
@@ -261,7 +280,16 @@ def main() -> None:
         if not args.no_judge:
             if not s.gemini_api_key:
                 raise SystemExit("the judge needs GEMINI_API_KEY (or pass --no-judge)")
-            judge = GeminiProvider(s.gemini_api_key, s.gemini_model, s.llm_timeout_s, 0.0)
+            judge_model = args.judge_model or s.gemini_model
+            judge = GeminiProvider(s.gemini_api_key, judge_model, s.llm_timeout_s, 0.0)
+
+    done: dict[str, dict] = {}
+    prev_duration = 0.0
+    if args.resume:
+        prev = json.loads(args.resume.read_text(encoding="utf-8"))
+        prev_duration = prev["config"].get("duration_s", 0.0)
+        done = {r["id"]: r for r in prev["items"] if finished(r, judge is not None)}
+        print(f"resuming: {len(done)} of {len(prev['items'])} questions already done")
 
     embedder = get_embedder()
     toolbox = make_toolbox(args, embedder) if args.agent else None
@@ -271,6 +299,9 @@ def main() -> None:
     rows = []
     t_start = time.perf_counter()
     for n, item in enumerate(items, start=1):
+        if item.id in done:
+            rows.append(done[item.id])
+            continue
         try:
             row = run_item(item, args, embedder, llm, judge, toolbox)
         except (psycopg.OperationalError, PoolTimeout) as exc:
@@ -288,6 +319,13 @@ def main() -> None:
             or ("refused" if row.get("refused") else f"r@5={row.get('recall@5', '-')}")
         )
         print(f"[{n:3}/{len(items)}] {item.id} {item.type:12} {str(status)[:60]}", flush=True)
+        if daily_quota_hit(row):
+            print("daily quota used up: stopping. Continue later with --resume <saved file>.")
+            rows += [
+                {"id": i.id, "type": i.type, "question": i.question, "error": "not run (quota)"}
+                for i in items[n:]
+            ]
+            break
     pool.close()
 
     summary = summarize(rows, args.retrieval_only)
@@ -304,9 +342,9 @@ def main() -> None:
         "agent_max_tool_words": s.agent_max_tool_words if args.agent else None,
         "llm": None if args.retrieval_only else [p.name for p in llm.providers],
         "llm_model": rows[0].get("model") if rows else None,
-        "judge_model": s.gemini_model if judge else None,
+        "judge_model": judge.model if judge else None,
         "golden_items": len(items),
-        "duration_s": round(time.perf_counter() - t_start, 1),
+        "duration_s": round(time.perf_counter() - t_start + prev_duration, 1),
     }
     RESULTS_DIR.mkdir(exist_ok=True)
     out = RESULTS_DIR / f"{datetime.now():%Y%m%d-%H%M%S}_{args.name}.json"

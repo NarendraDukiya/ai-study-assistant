@@ -37,6 +37,10 @@ class Settings(BaseSettings):
     rate_limit_per_min: int = 20  # /ask requests per client IP per minute; 0 disables
 
     # Agent mode (POST /ask with "agent": true): the LLM may call tools before answering.
+    # Opt-in per request, not the default. On the golden set with Gemini it raised correctness
+    # 0.938 -> 0.988 (multi-page 0.800 -> 0.950) for 1.68 LLM calls and 1.9x the tokens per
+    # question. The default chain starts with a local 3B model on a CPU, where each extra call
+    # costs ~40 s, and that model picked weak search queries in a smoke test.
     agent_max_steps: int = 4  # LLM calls per question; still calling tools after that = refusal
     agent_max_tool_words: int = 1500  # passage words sent to the LLM in all (first search incl.)
     agent_provider: str = ""  # "" = the normal fallback chain; e.g. "gemini" for a better tool user

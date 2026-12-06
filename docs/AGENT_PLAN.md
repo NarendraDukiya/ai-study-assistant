@@ -12,12 +12,13 @@ overall (see `README.md`). An agent can search again for the part it is still mi
 
 ## Status (6 Dec 2026)
 
-Implemented: M1-M5 and the eval tooling of M6 (62 pytest + 7 vitest tests pass, offline).
-A 3-question smoke run on Gemini (`eval/results/*_smoke-agent.json`) worked end to end: on a
-multi-page question the agent searched again and covered all source pages.
+Done: M1-M6, and M7 except the merge and push (yours). Branch `feat/agent-mode`.
+Full results: `README.md` → "Agent mode vs plain RAG"; runs `eval/results/20261206-231624_rag-150x7.json`
+and `eval/results/20261206-232705_agent-v1.json` (results are git-ignored, kept locally).
 
-Not done yet: the commit + branch of step 0, the full RAG-vs-agent runs, the README results
-table, the default decision, and M7.
+Headline: correctness 0.938 → 0.988 (multi-page 0.800 → 0.950), evidence recall on multi-page
+0.742 → 0.833, faithfulness and refusal accuracy 1.000 in both, 1.68 LLM calls and 1.9× input
+tokens per question, 0% invalid tool calls, 3% step-limit hits. Default: agent mode off (opt-in).
 
 Ollama check (same question, `llama3.2:3b`): its tool call was valid, but its second query only
 found 1 new chunk, and it then refused (80 s). As the risks table expected, a 3B model is a
@@ -33,9 +34,9 @@ Deviations from the plan:
 
 ## 0. Before starting
 
-- [ ] Commit the current uncommitted work (`README.md`, `api/config.py`, `api/main.py`,
+- [x] Commit the current uncommitted work (`README.md`, `api/config.py`, `api/main.py`,
       `api/rag/generate.py`, `tests/test_production.py`) so agent mode starts from a clean tree.
-- [ ] Create a branch: `git checkout -b feat/agent-mode`.
+- [x] Create a branch: `git checkout -b feat/agent-mode`.
 - [x] Check that both providers support tools with the models in `api/config.py`:
   - Ollama `llama3.2:3b` supports `tools` in `/api/chat`, but a 3B model is weak at choosing tools.
     Expect to also test a larger tool-capable model (e.g. `qwen2.5:7b` / `llama3.1:8b`) if 3B fails.
@@ -153,19 +154,19 @@ agent_provider: str = ""  # "" = normal fallback chain; e.g. "gemini" if Ollama 
   - **evidence recall**: share of `source_pages` covered by chunks the agent actually retrieved
   - avg **tool calls per question**, **% invalid tool calls**, % runs hitting the step limit
   - p50/p95 latency, tokens and **cost per question**
-- [ ] Runs to compare, same provider/model for both:
+- [x] Runs to compare, same provider/model for both:
   ```
   uv run python -m eval.run_eval --name rag-baseline   --provider gemini
   uv run python -m eval.run_eval --name agent-v1       --provider gemini --agent
   ```
   Optionally also `--provider ollama` to show whether a local model can use tools.
-- [ ] Add a results table to `README.md`: RAG vs agent, by question type, with latency and cost.
-- [ ] Decide on the default from the numbers (e.g. agent only for multi-part questions, or off),
+- [x] Add a results table to `README.md`: RAG vs agent, by question type, with latency and cost.
+- [x] Decide on the default from the numbers (e.g. agent only for multi-part questions, or off),
       and write the reason in `api/config.py` like the reranker decision.
 
 ### M7. Wrap-up
-- [ ] `ruff check`, `pytest`, `vitest` and CI green.
-- [ ] Update `docs/PLAN.md` architecture diagram and `README.md` features.
+- [x] `ruff check`, `pytest`, `vitest` and CI green.
+- [x] Update `docs/PLAN.md` architecture diagram and `README.md` features.
 - [ ] Merge the branch and push (you push; it's your repo).
 
 ---
@@ -187,6 +188,12 @@ agent_provider: str = ""  # "" = normal fallback chain; e.g. "gemini" if Ollama 
 > Added an **agent mode** with **LLM tool calling** (search, page lookup, chapter list) and a
 > bounded tool loop; on the golden set it lifted multi-page answer accuracy from **X to Y** at
 > **Z× latency / $C per question**, with step limits and refusal guardrails.
+
+Filled in from the 6 Dec runs (100 questions, gemini-3.5-flash-lite, judged by 3.1-flash-lite):
+> Built an **LLM tool-calling agent** (search, page lookup, chapter list; bounded 4-step loop)
+> and evaluated it against single-shot RAG on a 100-question golden set: answer correctness
+> **0.938 → 0.988** (multi-page **0.80 → 0.95**) at **1.7 LLM calls and 1.9× tokens** per
+> question, with **0% invalid tool calls** and 100% refusal accuracy kept.
 
 If agent mode does **not** beat plain RAG, write that honestly instead:
 > Built and evaluated an **LLM tool-calling agent** against single-shot RAG; kept RAG as the

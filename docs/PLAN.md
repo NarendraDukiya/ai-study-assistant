@@ -40,6 +40,13 @@ Public data only (NCERT textbooks).
                  ├─ 5. prompt = question + top-5 chunks (with ids) → LLM (pluggable provider)
                  ├─ 6. answer must cite chunk ids → map to book/page
                  └─ 7. log: latency per step, tokens, cost, retrieved ids  → Postgres
+
+ Agent mode (/ask with "agent": true) replaces step 5 with a bounded tool loop:
+   first search (step 3's results) ──► LLM ──► answer with [S#] citations
+                                        │  ▲
+                        tool calls      ▼  │  results (new chunks get the next S# labels)
+              search_textbook · get_page · list_chapters
+   limits: 4 LLM calls (then canonical refusal), 1,500 passage words; trace in the response
 ```
 
 **Pluggable LLM provider:** one interface, three backends:
@@ -80,7 +87,9 @@ api/
     retrieve.py         # vector, keyword, hybrid (RRF)
     rerank.py           # cross-encoder
     prompt.py           # prompt template with chunk ids
-    generate.py         # provider interface + Ollama/API/fallback
+    generate.py         # provider interface + Ollama/API/fallback (+ tool calling)
+    agent.py            # agent mode: bounded tool loop, stable S# labels, trace
+    tools.py            # search_textbook, get_page, list_chapters (Pydantic-validated)
     guardrail.py        # in-scope check
     cache.py
   db/schema.sql
@@ -109,6 +118,7 @@ docker-compose.yml
 | 9 | **Experiments:** chunk size, overlap, top-k, 2 LLMs (local vs API) | `RESULTS.md` with the best config and why | 🚧 chunk size done (150×10 best for retrieval); answer-level run + local LLM pending |
 | 10 | **Production features:** SSE streaming, cache, in-scope guardrail, per-step latency + token/cost logging, provider fallback, rate limit | Logs show each step's time; cached repeats < 50 ms | ✅ cache hit 3–9 ms; guardrail refusal 24 ms |
 | 11 | **Vue UI:** chat view, streaming over SSE, clickable citations, sources panel, eval dashboard, Pinia store | Demo-able end to end | ✅ chat (SSE streaming, citation chips → sources panel), eval dashboard |
+| 11b | **Agent mode:** LLM tool calling (search, page, chapters) in a bounded loop, compared with plain RAG on the golden set ([AGENT_PLAN.md](AGENT_PLAN.md)) | Eval shows agent vs RAG with latency and tokens | ✅ correct 0.938 → 0.988 (multi-page 0.800 → 0.950), 1.68 LLM calls, 1.9× tokens; opt-in |
 | 12 | **Ship:** deploy, demo GIF, README (diagram, results, design decisions, limits, next steps) | Live link + README understandable in 60 s | |
 
 **Stretch (after v1):** fine-tune the embedding model on the Q/A pairs and show recall@5 going up;

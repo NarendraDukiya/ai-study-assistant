@@ -77,7 +77,7 @@ uv run python -m eval.run_eval --name agent-v1     --provider gemini --agent
 ```
 Agent runs add evidence recall (source pages covered by everything the LLM was given),
 correctness by question type, tool calls per question, the invalid-call rate and the step-limit
-rate. (Full comparison pending.)
+rate.
 
 ## Results
 
@@ -88,6 +88,39 @@ Run with `uv run python -m eval.run_eval --name <run>`; each run is saved in `ev
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Vector only, 300-word chunks, gemini-3.5-flash-lite | 0.881 | 0.862 | 0.911 | 1.000 | 1.000 | 6.2% | 1.1 s / 6.2 s* |
 | Hybrid (vector + full-text, RRF), gemini-3.5-flash-lite | 0.900 | 0.897 | 0.906 | 1.000 | 1.000 | 7.5% | 1.9 s / 27 s* |
+
+**Agent mode vs plain RAG** (6 Dec 2026; both 150-word chunks, gemini-3.5-flash-lite answering,
+gemini-3.1-flash-lite judging, same 100 questions):
+
+| | Plain RAG (k = 7) | Agent (first search k = 5, + tools) |
+| --- | --- | --- |
+| Correctness, all answerable | 0.938 | **0.988** |
+| … single-page (60) | 0.983 | **1.000** |
+| … multi-page (20) | 0.800 | **0.950** |
+| Evidence recall, multi-page | 0.742 | **0.833** |
+| Faithfulness | 1.000 | 1.000 |
+| Refusal accuracy (20 not in the book) | 1.000 | 1.000 |
+| False refusals | 3.7% | 1.3% |
+| Citation precision | 0.880 | 0.896 |
+| LLM calls / question | 1 | 1.68 (3.15 on unanswerable) |
+| Tool calls / question | – | 0.71; 0% invalid; 3% hit the step limit |
+| Input tokens / question | 1,664 | 3,094 (1.9×) |
+| Latency p50 / p95 | 1.1 s / 2.1 s | 1.5 s / 26.6 s‡ |
+
+65 of 100 questions were answered from the first search with no tool call. The gains come from
+multi-page questions, where the agent searched again for the missing part (e.g. "dimension
+symbols base quantities Table 1.1"). The cost is on questions the book can't answer: the agent
+keeps searching before it refuses (3.15 LLM calls, 3.8× the tokens). One multi-page question
+went from partial to refused when it hit the step limit. Search was the most used tool (47
+calls), then list_chapters (16) and get_page (8). With only 20 multi-page questions,
+0.80 → 0.95 is 3 questions, and this is a single run.
+
+‡ The tail is mostly free-tier rate limiting: more calls per question means more 429s, each
+retried after a 5 / 20 / 60 s wait. Single-call questions took up to 27 s.
+
+**Default: agent mode off.** With Gemini it is clearly better and costs ~1.9× tokens, so it's
+a toggle in the UI and API. The default chain starts with a local 3B model on a CPU, where each
+extra LLM call adds ~40 s. A smoke test also showed `llama3.2:3b` choosing weak search queries.
 
 **Retrieval only** (no LLM; local Postgres; latency = embed + search (+ rerank) on a laptop CPU):
 
@@ -115,8 +148,9 @@ model. On a laptop CPU, Ollama reads the prompt at ~40 tokens/s, so prompt size 
 answer time: 30% less text than 300 × 5 cut uncached answers from ~62–72 s to ~41–49 s.
 
 Same amount of text for the LLM, but smaller chunks spread it over more distinct pages, which is
-exactly what multi-page questions need. (Answer-level eval of 150×10 pending: Gemini free-tier
-daily quota.)
+exactly what multi-page questions need. Answer-level eval of the 150 × 7 default: correctness
+0.938, faithfulness 1.000, refusal accuracy 1.000 (the plain RAG column above; judged by
+gemini-3.1-flash-lite, unlike the 300-word rows judged by 3.5-flash-lite).
 
 Rerankers didn't pay off here: 9 of the 13 questions hybrid misses in the top 5 have their pages
 in the top 20, but they're multi-page questions, and a cross-encoder ranks each chunk against the
