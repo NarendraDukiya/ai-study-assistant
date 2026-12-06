@@ -1,3 +1,5 @@
+import logging
+import threading
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -5,6 +7,28 @@ from fastapi import FastAPI
 from api.config import get_settings
 from api.db import ensure_schema, get_pool
 from api.routes import admin, ask, health, search
+
+log = logging.getLogger(__name__)
+
+
+def _warm_ollama(settings) -> None:
+    """Background: load the local model so the first question doesn't pay for it."""
+    from api.rag.generate import LLMError, OllamaProvider
+    from api.rag.prompt import SYSTEM_PROMPT
+
+    p = OllamaProvider(
+        settings.ollama_url,
+        settings.ollama_model,
+        settings.llm_timeout_s,
+        settings.llm_temperature,
+        settings.ollama_keep_alive,
+        settings.ollama_num_ctx,
+    )
+    try:
+        p.warmup(SYSTEM_PROMPT)
+        log.info("ollama warm: %s", settings.ollama_model)
+    except LLMError as exc:
+        log.warning("%s (answers will fall back if Ollama stays down)", exc)
 
 
 @asynccontextmanager
@@ -21,6 +45,8 @@ async def lifespan(app: FastAPI):
 
             get_reranker()
     ensure_schema(pool)
+    if settings.ollama_warmup and "ollama" in settings.llm_providers:
+        threading.Thread(target=_warm_ollama, args=(settings,), daemon=True).start()
     yield
     pool.close()
 

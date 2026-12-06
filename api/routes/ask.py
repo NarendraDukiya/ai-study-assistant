@@ -2,8 +2,12 @@
 
 Request flow: rate limit -> answer cache -> embed + retrieve -> guardrail -> LLM -> citations
 -> cache + request log. Both endpoints share everything except how the LLM text is delivered.
+
+With "agent": true the LLM step is the tool loop of api/rag/agent.py (search again, read a page,
+list chapters) instead of one call; everything around it is the same.
 """
 
+import hashlib
 import json
 import time
 from collections.abc import Iterator
@@ -15,13 +19,15 @@ from pydantic import BaseModel, Field
 
 from api.config import Settings, get_settings
 from api.db import get_pool
+from api.rag.agent import AgentStep, StepStarted, run_agent, run_agent_iter
 from api.rag.answer import Answer, Prepared, finish, prepare
 from api.rag.cache import cache_get, cache_key, cache_put, log_request
 from api.rag.embed import get_embedder
 from api.rag.generate import FallbackProvider, LLMError, LLMResult, build_provider
 from api.rag.pipeline import retrieve as run_retrieval
-from api.rag.prompt import SYSTEM_PROMPT, format_chapter, format_pages
+from api.rag.prompt import AGENT_SYSTEM_PROMPT, SYSTEM_PROMPT, format_chapter, format_pages
 from api.rag.retrieve import Hit, Mode
+from api.rag.tools import Toolbox, fetch_chapters, fetch_page
 from api.ratelimit import rate_limit
 
 router = APIRouter(tags=["ask"])
@@ -34,6 +40,7 @@ class AskRequest(BaseModel):
     mode: Mode | None = None  # None = settings.retrieval_mode
     rerank: bool | None = None  # None = settings.rerank
     use_cache: bool = True
+    agent: bool = False  # let the LLM call tools (search again, read a page) before answering
 
 
 class CitationOut(BaseModel):
@@ -52,6 +59,17 @@ class SourceOut(BaseModel):
     text: str
 
 
+class AgentStepOut(BaseModel):
+    tool: str
+    args: dict
+    llm_call: int  # 0 = the automatic first search
+    labels: list[str]
+    chunk_ids: list[int]
+    error: str | None
+    skipped: bool
+    ms: float
+
+
 class AskResponse(BaseModel):
     question: str
     answer: str
@@ -68,6 +86,12 @@ class AskResponse(BaseModel):
     cost_usd: float
     timings_ms: dict[str, float]
     provider_errors: list[str]
+    steps: list[AgentStepOut] = []  # agent mode: the tool calls made, in order
+    step_limit_hit: bool = False  # agent mode: refused because it was still searching
+
+
+def step_out(s: AgentStep) -> AgentStepOut:
+    return AgentStepOut(**vars(s))
 
 
 def sources_out(hits: list[Hit]) -> list[SourceOut]:
@@ -101,6 +125,8 @@ def to_response(a: Answer) -> AskResponse:
         cost_usd=round(a.cost_usd, 6),
         timings_ms=a.timings_ms,
         provider_errors=a.provider_errors,
+        steps=[step_out(s) for s in a.steps],
+        step_limit_hit=a.step_limit_hit,
     )
 
 
@@ -112,13 +138,28 @@ class Context:
         self.k = req.k or settings.top_k
         self.mode = req.mode or settings.retrieval_mode
         self.rerank = settings.rerank if req.rerank is None else req.rerank
+        only = req.provider or (settings.agent_provider if req.agent else None) or None
         try:
-            self.llm: FallbackProvider = build_provider(settings, only=req.provider)
+            self.llm: FallbackProvider = build_provider(settings, only=only)
         except LLMError as exc:
             raise HTTPException(503, str(exc)) from exc
         llm_id = [f"{p.name}:{getattr(p, 'model', '')}" for p in self.llm.providers]
+        extra = {}
+        if req.agent:  # agent and plain answers never share a cache entry
+            extra = {
+                "agent": True,
+                "agent_prompt": hashlib.sha256(AGENT_SYSTEM_PROMPT.encode()).hexdigest()[:12],
+                "agent_max_steps": settings.agent_max_steps,
+                "agent_max_tool_words": settings.agent_max_tool_words,
+            }
         self.key = cache_key(
-            req.question, settings, mode=self.mode, rerank=self.rerank, k=self.k, llm=llm_id
+            req.question,
+            settings,
+            mode=self.mode,
+            rerank=self.rerank,
+            k=self.k,
+            llm=llm_id,
+            **extra,
         )
 
     def cached(self) -> AskResponse | None:
@@ -144,6 +185,25 @@ class Context:
         return prepare(
             self.req.question, get_embedder(), retrieve, self.settings.guardrail_min_cosine
         )
+
+    def toolbox(self) -> Toolbox:
+        s = self.settings
+
+        def search(query: str, k: int) -> list[Hit]:
+            qvec = get_embedder().embed_query(query)
+            return run_retrieval(get_pool(), s, query, qvec, k, self.mode, self.rerank)
+
+        return Toolbox(
+            search=search,
+            page=lambda page: fetch_page(get_pool(), s.chunk_config, page),
+            chapters=lambda: fetch_chapters(get_pool(), s.chunk_config),
+        )
+
+    def agent_kwargs(self) -> dict:
+        return {
+            "max_steps": self.settings.agent_max_steps,
+            "max_tool_words": self.settings.agent_max_tool_words,
+        }
 
     def store(self, resp: AskResponse, endpoint: str, a: Answer | None = None) -> None:
         pool = get_pool()
@@ -183,6 +243,8 @@ def ask(req: AskRequest) -> AskResponse:
     try:
         if p.blocked:
             a = finish(p, None)
+        elif req.agent:
+            a = run_agent(p, ctx.llm, ctx.toolbox(), **ctx.agent_kwargs())
         else:
             t = time.perf_counter()
             result = ctx.llm.generate(SYSTEM_PROMPT, p.user_prompt)
@@ -203,7 +265,11 @@ def sse(event: str, data) -> str:
 @router.post("/ask/stream", dependencies=[Depends(rate_limit)])
 def ask_stream(req: AskRequest) -> StreamingResponse:
     """Server-Sent Events: `sources` (after retrieval), `token`* (answer text as it is
-    generated), then `done` (the full AskResponse, with parsed citations) or `error`."""
+    generated), then `done` (the full AskResponse, with parsed citations) or `error`.
+
+    Agent mode: a `step` event ({tool, args}) before each tool runs, then `sources` (every chunk
+    gathered), the final answer as one `token`, and `done`. Tool-calling replies aren't
+    streamed, because a reply may turn out to be tool calls rather than text."""
     ctx = Context(req, get_settings())
 
     def events() -> Iterator[str]:
@@ -215,6 +281,26 @@ def ask_stream(req: AskRequest) -> StreamingResponse:
             return
 
         p = ctx.prepare()
+        if req.agent and not p.blocked:
+            a: Answer | None = None
+            try:
+                for item in run_agent_iter(p, ctx.llm, ctx.toolbox(), **ctx.agent_kwargs()):
+                    if isinstance(item, StepStarted):
+                        yield sse("step", {"tool": item.tool, "args": item.args})
+                    elif isinstance(item, Answer):
+                        a = item
+            except LLMError as exc:
+                ctx.log_error("/ask/stream", str(exc))
+                yield sse("error", {"detail": str(exc)})
+                return
+            assert a is not None
+            resp = to_response(a)
+            yield sse("sources", [s.model_dump() for s in resp.sources])
+            yield sse("token", {"text": resp.answer})
+            yield sse("done", resp.model_dump())
+            ctx.store(resp, "/ask/stream", a)
+            return
+
         yield sse("sources", [s.model_dump() for s in sources_out(p.hits)])
         if p.blocked:
             a = finish(p, None)

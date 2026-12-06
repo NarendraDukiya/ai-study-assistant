@@ -8,6 +8,7 @@ export interface AskRequest {
   mode?: Mode
   rerank?: boolean
   use_cache?: boolean
+  agent?: boolean // let the LLM call tools (search again, read a page) before answering
 }
 
 export interface Source {
@@ -26,6 +27,22 @@ export interface Citation {
   pages: string
 }
 
+/** Sent live as an SSE `step` event, just before an agent tool runs. */
+export interface StepEvent {
+  tool: string // search_textbook | get_page | list_chapters
+  args: Record<string, unknown>
+}
+
+/** One tool call in an agent answer's trace (AskResponse.steps). */
+export interface AgentStep extends StepEvent {
+  llm_call: number // 0 = the automatic first search
+  labels: string[]
+  chunk_ids: number[]
+  error: string | null
+  skipped: boolean
+  ms: number
+}
+
 export interface AskResponse {
   question: string
   answer: string
@@ -42,6 +59,8 @@ export interface AskResponse {
   cost_usd: number
   timings_ms: Record<string, number>
   provider_errors: string[]
+  steps?: AgentStep[] // agent mode only
+  step_limit_hit?: boolean
 }
 
 export interface EvalRun {

@@ -41,6 +41,10 @@ class Answer:
     timings_ms: dict[str, float] = field(default_factory=dict)
     provider_errors: list[str] = field(default_factory=list)
     guardrail: str | None = None  # why the question was refused before the LLM, if it was
+    # Agent mode only (api/rag/agent.py): the tool-call trace, and how the loop ended.
+    steps: list = field(default_factory=list)  # list[AgentStep]
+    llm_calls: int = 0
+    step_limit_hit: bool = False
 
 
 @dataclass

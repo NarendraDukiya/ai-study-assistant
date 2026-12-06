@@ -13,9 +13,12 @@ class Settings(BaseSettings):
     embedding_model: str = "BAAI/bge-small-en-v1.5"
     # bge v1.5 retrieves better when queries (not passages) get this instruction prefix.
     query_prefix: str = "Represent this sentence for searching relevant passages: "
-    chunk_config: str = "fixed-300-50"  # which chunking /search reads from
+    # Which chunking /search reads from. 150-word chunks x top_k 7 (~1,050 words) gives the local
+    # LLM 30% less text to read than 300 x 5 (~1,500) and better recall (0.923 vs 0.900): on a
+    # CPU, prompt reading is most of Ollama's latency (~40 tokens/s).
+    chunk_config: str = "fixed-150-30"
     preload_models: bool = True  # load the embedding model at startup, not on the first request
-    top_k: int = 5  # chunks given to the LLM
+    top_k: int = 7  # chunks given to the LLM
     retrieval_mode: str = "hybrid"  # vector | keyword | hybrid
     retrieval_candidates: int = 20  # per method, before RRF fusion
     # Off by default: on the golden set neither MiniLM nor bge-reranker-base improved recall@5
@@ -33,6 +36,11 @@ class Settings(BaseSettings):
     log_requests: bool = True
     rate_limit_per_min: int = 20  # /ask requests per client IP per minute; 0 disables
 
+    # Agent mode (POST /ask with "agent": true): the LLM may call tools before answering.
+    agent_max_steps: int = 4  # LLM calls per question; still calling tools after that = refusal
+    agent_max_tool_words: int = 1500  # passage words sent to the LLM in all (first search incl.)
+    agent_provider: str = ""  # "" = the normal fallback chain; e.g. "gemini" for a better tool user
+
     # LLM providers, tried in this order: the first that answers wins (fallback chain).
     llm_providers: str = "ollama,gemini"
     llm_timeout_s: float = 120.0  # a 3B model on a laptop CPU can take a while
@@ -40,6 +48,10 @@ class Settings(BaseSettings):
 
     ollama_url: str = "http://localhost:11434"
     ollama_model: str = "llama3.2:3b"
+    ollama_keep_alive: str = "30m"  # keep the model in RAM between questions (Ollama default: 5m)
+    ollama_num_ctx: int = 4096  # prompt (~1.6k tokens) + answer must fit
+    ollama_num_predict: int = 400  # cap on answer tokens (~9 tokens/s on CPU); a safety net
+    ollama_warmup: bool = True  # load the model and cache the system prompt at API startup
 
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"

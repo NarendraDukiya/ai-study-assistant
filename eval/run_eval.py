@@ -3,6 +3,7 @@
     uv run python -m eval.run_eval --name vector-baseline --retrieval-only   # seconds, no LLM
     uv run python -m eval.run_eval --name vector-baseline                    # + answers + judge
     uv run python -m eval.run_eval --name smoke --limit 10                   # first 10 questions
+    uv run python -m eval.run_eval --name agent-v1 --provider gemini --agent # agent mode (tools)
 
 Writes eval/results/<timestamp>_<name>.json (config, summary, one row per question) and prints
 a summary table.
@@ -19,11 +20,13 @@ from psycopg_pool import PoolTimeout
 
 from api.config import get_settings
 from api.db import get_pool
+from api.rag.agent import answer_with_agent
 from api.rag.answer import answer_question
 from api.rag.embed import get_embedder
 from api.rag.generate import GeminiProvider, LLMError, build_provider
 from api.rag.pipeline import retrieve as run_retrieval
 from api.rag.retrieve import Hit
+from api.rag.tools import Toolbox, fetch_chapters, fetch_page
 from eval.golden import GoldenItem, load_golden
 from eval.judge import judge_answer
 from eval.metrics import citation_precision, mean, percentile, recall_at_k, reciprocal_rank
@@ -36,7 +39,21 @@ def pages(h: Hit) -> tuple[int, int]:
     return (h.page_start, h.page_end)
 
 
-def run_item(item: GoldenItem, args, embedder, llm, judge) -> dict:
+def make_toolbox(args, embedder) -> Toolbox:
+    s = get_settings()
+
+    def search(query: str, k: int) -> list[Hit]:
+        qvec = embedder.embed_query(query)
+        return run_retrieval(get_pool(), s, query, qvec, k, args.mode, args.rerank)
+
+    return Toolbox(
+        search=search,
+        page=lambda page: fetch_page(get_pool(), s.chunk_config, page),
+        chapters=lambda: fetch_chapters(get_pool(), s.chunk_config),
+    )
+
+
+def run_item(item: GoldenItem, args, embedder, llm, judge, toolbox=None) -> dict:
     s = get_settings()
     retrieved: list[Hit] = []
 
@@ -54,7 +71,18 @@ def run_item(item: GoldenItem, args, embedder, llm, judge) -> dict:
         row["timings_ms"] = {"total": round((time.perf_counter() - t0) * 1000, 1)}
     else:
         try:
-            a = answer_question(item.question, embedder, retrieve, llm)
+            if args.agent:
+                a = answer_with_agent(
+                    item.question,
+                    embedder,
+                    retrieve,
+                    llm,
+                    toolbox,
+                    max_steps=s.agent_max_steps,
+                    max_tool_words=s.agent_max_tool_words,
+                )
+            else:
+                a = answer_question(item.question, embedder, retrieve, llm)
         except LLMError as exc:
             row["error"] = str(exc)[:300]
             return row
@@ -69,8 +97,28 @@ def run_item(item: GoldenItem, args, embedder, llm, judge) -> dict:
             "output_tokens": a.output_tokens,
             "cost_usd": a.cost_usd,
             "timings_ms": a.timings_ms,
+            "context_chunks": len(a.hits),
+            "context_words": sum(len(h.text.split()) for h in a.hits),
         }
+        if args.agent:
+            row |= {
+                "llm_calls": a.llm_calls,
+                "step_limit_hit": a.step_limit_hit,
+                # The automatic first search (llm_call 0) is not a tool call the model chose.
+                "tool_calls": sum(st.llm_call > 0 for st in a.steps),
+                "invalid_tool_calls": sum(st.llm_call > 0 and bool(st.error) for st in a.steps),
+                "steps": [
+                    {"tool": st.tool, "args": st.args, "labels": st.labels, "error": st.error}
+                    for st in a.steps
+                ],
+            }
         if item.type != "unanswerable":
+            # Evidence recall: source pages covered by ALL the text the LLM was given (top-k
+            # for plain RAG; everything the agent gathered), so both modes are comparable.
+            given = [pages(h) for h in a.hits]
+            row["evidence_recall"] = (
+                recall_at_k(given, item.source_pages, len(given)) if given else 0.0
+            )
             cited = [
                 (h.page_start, h.page_end)
                 for h in a.hits
@@ -89,7 +137,7 @@ def run_item(item: GoldenItem, args, embedder, llm, judge) -> dict:
 
     row["retrieved_pages"] = [list(pages(h)) for h in retrieved]
     row["top1_score"] = round(retrieved[0].score, 4) if retrieved else None
-    row["context_words"] = sum(len(h.text.split()) for h in retrieved[: args.k])
+    row.setdefault("context_words", sum(len(h.text.split()) for h in retrieved[: args.k]))
     if item.type != "unanswerable":
         chunks = [pages(h) for h in retrieved]
         row["recall@5"] = recall_at_k(chunks, item.source_pages, 5)
@@ -123,10 +171,24 @@ def summarize(rows: list[dict], retrieval_only: bool) -> dict:
         r["judge"] for r in ans if r.get("judge", {}).get("correctness") not in (None, "error")
     ]
     score = {"correct": 1.0, "partial": 0.5, "incorrect": 0.0}
-    # A refused answerable question counts as incorrect for correctness.
+
+    def correctness_of(rows_: list[dict]) -> float:
+        # A refused answerable question counts as incorrect for correctness.
+        vals = [
+            score[r["judge"]["correctness"]]
+            for r in rows_
+            if r.get("judge", {}).get("correctness") not in (None, "error")
+        ]
+        return mean(vals + [0.0 for r in rows_ if r.get("refused")])
+
     correctness = [score[j["correctness"]] for j in judged] + [0.0 for r in ans if r.get("refused")]
     s |= {
         "correctness": mean(correctness),
+        "correctness_direct": correctness_of(by("direct")),
+        "correctness_multi": correctness_of(by("multi")),
+        "evidence_recall": mean([r.get("evidence_recall") for r in ans]),
+        "evidence_recall_direct": mean([r.get("evidence_recall") for r in by("direct")]),
+        "evidence_recall_multi": mean([r.get("evidence_recall") for r in by("multi")]),
         "correct_rate": mean(
             [1.0 if j["correctness"] == "correct" else 0.0 for j in judged]
             + [0.0 for r in ans if r.get("refused")]
@@ -140,7 +202,22 @@ def summarize(rows: list[dict], retrieval_only: bool) -> dict:
         "llm_p50_ms": percentile([r["timings_ms"]["llm"] for r in rows if "timings_ms" in r], 50),
         "cost_per_q_usd": mean([r.get("cost_usd") for r in rows if "cost_usd" in r]),
         "tokens_in_per_q": mean([r.get("input_tokens") for r in rows if "input_tokens" in r]),
+        "tokens_out_per_q": mean([r.get("output_tokens") for r in rows if "output_tokens" in r]),
     }
+    agent = [r for r in rows if "llm_calls" in r]
+    if agent:
+        calls = sum(r["tool_calls"] for r in agent)
+        s |= {
+            "llm_calls_per_q": mean([r["llm_calls"] for r in agent]),
+            "tool_calls_per_q": mean([r["tool_calls"] for r in agent]),
+            "tool_calls_per_q_multi": mean(
+                [r["tool_calls"] for r in agent if r["type"] == "multi"]
+            ),
+            "invalid_tool_call_rate": (
+                sum(r["invalid_tool_calls"] for r in agent) / calls if calls else 0.0
+            ),
+            "step_limit_rate": mean([1.0 if r["step_limit_hit"] else 0.0 for r in agent]),
+        }
     return s
 
 
@@ -165,7 +242,10 @@ def main() -> None:
     ap.add_argument("--k", type=int, default=get_settings().top_k, help="chunks given to the LLM")
     ap.add_argument("--limit", type=int, help="only the first N questions")
     ap.add_argument("--ids", nargs="*", help="only these ids, e.g. q001 q081")
+    ap.add_argument("--agent", action="store_true", help="agent mode: the LLM can call tools")
     args = ap.parse_args()
+    if args.agent and args.retrieval_only:
+        raise SystemExit("--agent needs answers; drop --retrieval-only")
 
     s = get_settings()
     items = load_golden()
@@ -176,13 +256,15 @@ def main() -> None:
 
     llm = judge = None
     if not args.retrieval_only:
-        llm = build_provider(s, only=args.provider)
+        only = args.provider or (s.agent_provider if args.agent else None) or None
+        llm = build_provider(s, only=only)
         if not args.no_judge:
             if not s.gemini_api_key:
                 raise SystemExit("the judge needs GEMINI_API_KEY (or pass --no-judge)")
             judge = GeminiProvider(s.gemini_api_key, s.gemini_model, s.llm_timeout_s, 0.0)
 
     embedder = get_embedder()
+    toolbox = make_toolbox(args, embedder) if args.agent else None
     pool = get_pool()
     pool.open(wait=True, timeout=60)
 
@@ -190,7 +272,7 @@ def main() -> None:
     t_start = time.perf_counter()
     for n, item in enumerate(items, start=1):
         try:
-            row = run_item(item, args, embedder, llm, judge)
+            row = run_item(item, args, embedder, llm, judge, toolbox)
         except (psycopg.OperationalError, PoolTimeout) as exc:
             # Network/DB failure on this question: record it and keep going.
             row = {
@@ -217,6 +299,9 @@ def main() -> None:
         "k_retrieved": RETRIEVE_K,
         "embedding_model": s.embedding_model,
         "k": args.k,
+        "agent": args.agent,
+        "agent_max_steps": s.agent_max_steps if args.agent else None,
+        "agent_max_tool_words": s.agent_max_tool_words if args.agent else None,
         "llm": None if args.retrieval_only else [p.name for p in llm.providers],
         "llm_model": rows[0].get("model") if rows else None,
         "judge_model": s.gemini_model if judge else None,

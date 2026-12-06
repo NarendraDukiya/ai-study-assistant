@@ -9,9 +9,10 @@ interface Saved {
   k: number
   rerank: boolean
   useCache: boolean
+  agent: boolean
 }
 
-const DEFAULTS: Saved = { mode: 'hybrid', k: 5, rerank: false, useCache: true }
+const DEFAULTS: Saved = { mode: 'hybrid', k: 5, rerank: false, useCache: true, agent: false }
 
 function load(): Saved {
   try {
@@ -28,9 +29,16 @@ export const useSettingsStore = defineStore('settings', () => {
   const k = ref(saved.k)
   const rerank = ref(saved.rerank)
   const useCache = ref(saved.useCache)
+  const agent = ref(saved.agent)
 
-  watch([mode, k, rerank, useCache], () => {
-    const value: Saved = { mode: mode.value, k: k.value, rerank: rerank.value, useCache: useCache.value }
+  watch([mode, k, rerank, useCache, agent], () => {
+    const value: Saved = {
+      mode: mode.value,
+      k: k.value,
+      rerank: rerank.value,
+      useCache: useCache.value,
+      agent: agent.value,
+    }
     localStorage.setItem(KEY, JSON.stringify(value))
   })
 
@@ -39,7 +47,8 @@ export const useSettingsStore = defineStore('settings', () => {
     k.value = DEFAULTS.k
     rerank.value = DEFAULTS.rerank
     useCache.value = DEFAULTS.useCache
+    agent.value = DEFAULTS.agent
   }
 
-  return { mode, k, rerank, useCache, reset }
+  return { mode, k, rerank, useCache, agent, reset }
 })

@@ -13,7 +13,7 @@ def test_cache_key_changes_with_settings():
     assert cache_key("what is torque", s, mode="hybrid", k=5) == base
     assert cache_key("What is torque?", s, mode="vector", k=5) != base
     assert (
-        cache_key("What is torque?", Settings(chunk_config="fixed-150-30"), mode="hybrid", k=5)
+        cache_key("What is torque?", Settings(chunk_config="fixed-300-50"), mode="hybrid", k=5)
         != base
     )
 

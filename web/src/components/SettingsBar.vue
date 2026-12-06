@@ -22,6 +22,10 @@ const settings = useSettingsStore()
       <input v-model="settings.rerank" type="checkbox" />
       Rerank
     </label>
+    <label class="check" title="The model can search again or read a page before answering">
+      <input v-model="settings.agent" type="checkbox" />
+      Agent
+    </label>
     <label class="check">
       <input v-model="settings.useCache" type="checkbox" />
       Cache

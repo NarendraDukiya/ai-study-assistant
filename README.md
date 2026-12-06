@@ -55,13 +55,29 @@ uv run ruff check . && uv run ruff format --check .
 | --- | --- |
 | `GET /search?q=...` | Top chunks for a question (`mode=vector\|keyword\|hybrid`, `rerank=true`) |
 | `POST /ask` | Answer with `[S#]` citations mapped to chapter/page, or "I don't know from these books." |
-| `POST /ask/stream` | Same, as Server-Sent Events: `sources` → `token`… → `done` |
+| `POST /ask/stream` | Same, as Server-Sent Events: (`step`… in agent mode) → `sources` → `token`… → `done` |
 | `GET /health/db` | Postgres + pgvector check |
 
 Every `/ask` goes through: rate limit (per IP) → answer cache (repeat questions in ~10 ms) →
 embed + hybrid retrieval → guardrail (off-topic questions refused without an LLM call) → LLM
 (Gemini, with Ollama as optional local/fallback provider) → citation parsing → request log
 (per-step timings, tokens, cost, retrieved and cited chunks).
+
+**Agent mode** (`"agent": true`, or the *Agent* toggle in the UI): instead of one LLM call over
+one retrieval, the LLM gets the first search's results plus three tools, `search_textbook`,
+`get_page` and `list_chapters`. It can search again for any part of the question the sources
+don't cover yet. Limits: at most 4 LLM calls (still calling tools after that = refusal) and
+1,500 words of passages in total. Every chunk keeps one `S#` label for the whole loop, so
+citations work as in plain RAG. The stream adds a `step` event per tool call, and the response
+includes the full trace. Compare it with plain RAG on the golden set:
+
+```bash
+uv run python -m eval.run_eval --name rag-baseline --provider gemini
+uv run python -m eval.run_eval --name agent-v1     --provider gemini --agent
+```
+Agent runs add evidence recall (source pages covered by everything the LLM was given),
+correctness by question type, tool calls per question, the invalid-call rate and the step-limit
+rate. (Full comparison pending.)
 
 ## Results
 
@@ -91,8 +107,12 @@ Run with `uv run python -m eval.run_eval --name <run>`; each run is saved in `ev
 | --- | --- | --- | --- | --- | --- |
 | **150 words, 30 overlap** | **10** | 1,500 | **0.971** | **1.000** | **0.883** |
 | 200 words, 40 overlap | 8 | 1,600 | 0.935 | 0.967 | 0.842 |
-| 300 words, 50 overlap (current) | 5 | 1,500 | 0.900 | 0.967 | 0.700 |
+| 300 words, 50 overlap | 5 | 1,500 | 0.900 | 0.967 | 0.700 |
 | 380 words, 60 overlap | 4 | 1,520 | 0.881 | 0.933 | 0.725 |
+
+Default now: **150-word chunks, k = 7** (~1,050 words, recall 0.923), chosen for the local
+model. On a laptop CPU, Ollama reads the prompt at ~40 tokens/s, so prompt size is most of the
+answer time: 30% less text than 300 × 5 cut uncached answers from ~62–72 s to ~41–49 s.
 
 Same amount of text for the LLM, but smaller chunks spread it over more distinct pages, which is
 exactly what multi-page questions need. (Answer-level eval of 150×10 pending: Gemini free-tier

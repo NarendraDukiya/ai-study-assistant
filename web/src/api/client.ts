@@ -1,10 +1,11 @@
-import type { AskRequest, AskResponse, EvalRun, Source } from './types'
+import type { AskRequest, AskResponse, EvalRun, Source, StepEvent } from './types'
 
 export interface StreamHandlers {
   onSources: (sources: Source[]) => void
   onToken: (text: string) => void
   onDone: (response: AskResponse) => void
   onError: (message: string) => void
+  onStep?: (step: StepEvent) => void // agent mode: a tool is about to run
 }
 
 export interface SseEvent {
@@ -75,7 +76,8 @@ export async function askStream(
       buffer = parsed.rest
       for (const { event, data } of parsed.events) {
         const payload = JSON.parse(data)
-        if (event === 'sources') handlers.onSources(payload)
+        if (event === 'step') handlers.onStep?.(payload)
+        else if (event === 'sources') handlers.onSources(payload)
         else if (event === 'token') handlers.onToken(payload.text)
         else if (event === 'done') {
           finished = true

@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { askStream } from '../api/client'
-import type { AskResponse, Source } from '../api/types'
+import type { AgentStep, AskResponse, Source, StepEvent } from '../api/types'
 import { useSettingsStore } from './settings'
 
 export type Status = 'retrieving' | 'streaming' | 'done' | 'error'
@@ -12,6 +12,7 @@ export interface Turn {
   answer: string // grows token by token while streaming
   status: Status
   sources: Source[]
+  steps: (StepEvent | AgentStep)[] // agent mode: live tool calls, then the final trace
   result: AskResponse | null // the final response, with parsed citations and timings
   error: string | null
 }
@@ -41,6 +42,7 @@ export const useChatStore = defineStore('chat', () => {
       answer: '',
       status: 'retrieving',
       sources: [],
+      steps: [],
       result: null,
       error: null,
     })
@@ -57,8 +59,12 @@ export const useChatStore = defineStore('chat', () => {
         mode: settings.mode,
         rerank: settings.rerank,
         use_cache: settings.useCache,
+        agent: settings.agent,
       },
       {
+        onStep: (step) => {
+          turn.steps.push(step)
+        },
         onSources: (sources) => {
           turn.sources = sources
           turn.status = 'streaming'
@@ -70,6 +76,7 @@ export const useChatStore = defineStore('chat', () => {
           turn.result = resp
           turn.answer = resp.answer // canonical text (e.g. the exact refusal sentence)
           turn.sources = resp.sources
+          if (resp.steps?.length) turn.steps = resp.steps // adds labels and errors
           turn.status = 'done'
         },
         onError: (message) => {

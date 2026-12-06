@@ -2,6 +2,15 @@
 
 Every provider takes a system prompt and a user prompt and returns an LLMResult with token
 counts and latency, so cost and speed can be compared across providers.
+
+Agent mode adds generate_with_tools(): the model may answer, or ask for tools to be run. Tools and
+conversation messages are described once, provider-neutrally (ToolSpec, ToolCall, the message
+dicts below), and each provider converts them to its own wire format.
+
+Neutral messages (after the system prompt):
+    {"role": "user", "content": str}
+    {"role": "assistant", "content": str, "tool_calls": list[ToolCall]}
+    {"role": "tool", "name": str, "id": str, "content": str}   # result of one ToolCall
 """
 
 import json
@@ -31,10 +40,48 @@ class LLMResult:
     errors: list[str] = field(default_factory=list)  # failures of providers tried before this one
 
 
+@dataclass
+class ToolSpec:
+    """A tool the model may call. `parameters` is a JSON schema kept to the subset both Ollama
+    and Gemini accept (type, properties, required, description, minimum, maximum)."""
+
+    name: str
+    description: str
+    parameters: dict | None = None  # None = no arguments
+
+
+@dataclass
+class ToolCall:
+    name: str
+    args: dict
+    id: str = ""
+    # Gemini 3 signs each function call it makes and wants the signature sent back with it.
+    signature: str | None = None
+
+
+@dataclass
+class ToolReply:
+    """One model turn in a tool loop: final text, or tool calls to run (or both)."""
+
+    text: str
+    tool_calls: list[ToolCall]
+    provider: str
+    model: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    latency_ms: float = 0.0
+    cost_usd: float = 0.0
+    errors: list[str] = field(default_factory=list)
+
+
 class LLMProvider(Protocol):
     name: str
 
     def generate(self, system: str, user: str) -> LLMResult: ...
+
+    def generate_with_tools(
+        self, system: str, messages: list[dict], tools: list[ToolSpec]
+    ) -> ToolReply: ...
 
     def stream(self, system: str, user: str) -> Iterator["str | LLMResult"]:
         """Yield text pieces as they arrive, then one final LLMResult (full text + usage)."""
@@ -44,24 +91,55 @@ class LLMProvider(Protocol):
 class OllamaProvider:
     name = "ollama"
 
-    def __init__(self, url: str, model: str, timeout_s: float, temperature: float) -> None:
+    def __init__(
+        self,
+        url: str,
+        model: str,
+        timeout_s: float,
+        temperature: float,
+        keep_alive: str = "30m",
+        num_ctx: int = 4096,
+        num_predict: int = 400,
+    ) -> None:
         self.url, self.model = url.rstrip("/"), model
         self.timeout_s, self.temperature = timeout_s, temperature
+        self.keep_alive, self.num_ctx, self.num_predict = keep_alive, num_ctx, num_predict
+
+    def _body(self, system: str, user: str, stream: bool, num_predict: int | None = None) -> dict:
+        # The system prompt goes first and never changes, so Ollama reuses its cached KV for it
+        # and only has to read the sources + question of each request.
+        return {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "stream": stream,
+            "keep_alive": self.keep_alive,
+            "options": {
+                "temperature": self.temperature,
+                "num_ctx": self.num_ctx,
+                "num_predict": self.num_predict if num_predict is None else num_predict,
+            },
+        }
+
+    def warmup(self, system: str) -> None:
+        """Load the model and fill the KV cache with the system prompt (1-token answer)."""
+        try:
+            httpx.post(
+                f"{self.url}/api/chat",
+                json=self._body(system, "Ready?", stream=False, num_predict=1),
+                timeout=self.timeout_s,
+            ).raise_for_status()
+        except httpx.HTTPError as exc:
+            raise LLMError(f"ollama warmup: {type(exc).__name__}: {exc}") from exc
 
     def generate(self, system: str, user: str) -> LLMResult:
         t0 = time.perf_counter()
         try:
             resp = httpx.post(
                 f"{self.url}/api/chat",
-                json={
-                    "model": self.model,
-                    "messages": [
-                        {"role": "system", "content": system},
-                        {"role": "user", "content": user},
-                    ],
-                    "stream": False,
-                    "options": {"temperature": self.temperature},
-                },
+                json=self._body(system, user, stream=False),
                 timeout=self.timeout_s,
             )
             resp.raise_for_status()
@@ -80,6 +158,70 @@ class OllamaProvider:
             latency_ms=(time.perf_counter() - t0) * 1000,
         )
 
+    @staticmethod
+    def _messages(messages: list[dict]) -> list[dict]:
+        out = []
+        for m in messages:
+            if m["role"] == "assistant":
+                msg: dict = {"role": "assistant", "content": m.get("content", "")}
+                if m.get("tool_calls"):
+                    msg["tool_calls"] = [
+                        {"function": {"name": c.name, "arguments": c.args}} for c in m["tool_calls"]
+                    ]
+                out.append(msg)
+            elif m["role"] == "tool":
+                out.append({"role": "tool", "content": m["content"], "tool_name": m["name"]})
+            else:
+                out.append({"role": "user", "content": m["content"]})
+        return out
+
+    def generate_with_tools(
+        self, system: str, messages: list[dict], tools: list[ToolSpec]
+    ) -> ToolReply:
+        body = self._body(system, "", stream=False)
+        body["messages"] = [{"role": "system", "content": system}, *self._messages(messages)]
+        body["tools"] = [
+            {
+                "type": "function",
+                "function": {
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters or {"type": "object", "properties": {}},
+                },
+            }
+            for t in tools
+        ]
+        t0 = time.perf_counter()
+        try:
+            resp = httpx.post(f"{self.url}/api/chat", json=body, timeout=self.timeout_s)
+            resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise LLMError(f"ollama: {type(exc).__name__}: {exc}") from exc
+        data = resp.json()
+        msg = data.get("message") or {}
+        calls = []
+        for i, c in enumerate(msg.get("tool_calls") or []):
+            fn = c.get("function") or {}
+            args = fn.get("arguments") or {}
+            if isinstance(args, str):  # some models return the arguments as a JSON string
+                try:
+                    args = json.loads(args)
+                except json.JSONDecodeError:
+                    args = {"_raw": args}  # the agent reports it back as an invalid call
+            calls.append(ToolCall(fn.get("name", ""), args, c.get("id") or f"call_{i}"))
+        text = (msg.get("content") or "").strip()
+        if not text and not calls:
+            raise LLMError("ollama: empty answer")
+        return ToolReply(
+            text=text,
+            tool_calls=calls,
+            provider=self.name,
+            model=self.model,
+            input_tokens=data.get("prompt_eval_count", 0),
+            output_tokens=data.get("eval_count", 0),
+            latency_ms=(time.perf_counter() - t0) * 1000,
+        )
+
     def stream(self, system: str, user: str) -> Iterator[str | LLMResult]:
         t0 = time.perf_counter()
         parts: list[str] = []
@@ -88,15 +230,7 @@ class OllamaProvider:
             with httpx.stream(
                 "POST",
                 f"{self.url}/api/chat",
-                json={
-                    "model": self.model,
-                    "messages": [
-                        {"role": "system", "content": system},
-                        {"role": "user", "content": user},
-                    ],
-                    "stream": True,
-                    "options": {"temperature": self.temperature},
-                },
+                json=self._body(system, user, stream=True),
                 timeout=self.timeout_s,
             ) as resp:
                 resp.raise_for_status()
@@ -160,6 +294,28 @@ class GeminiProvider:
             "contents": [{"role": "user", "parts": [{"text": user}]}],
             "generationConfig": config,
         }
+        data = self._post(body)
+        try:
+            parts = data["candidates"][0]["content"]["parts"]
+            text = "".join(p.get("text", "") for p in parts).strip()
+        except (KeyError, IndexError):
+            text = ""
+        if not text:
+            reason = (data.get("candidates") or [{}])[0].get("finishReason", "no candidates")
+            raise LLMError(f"gemini: empty answer ({reason})")
+        tin, tout, cost = self._usage(data)
+        return LLMResult(
+            text=text,
+            provider=self.name,
+            model=self.model,
+            input_tokens=tin,
+            output_tokens=tout,
+            latency_ms=(time.perf_counter() - t0) * 1000,
+            cost_usd=cost,
+        )
+
+    def _post(self, body: dict) -> dict:
+        """generateContent with retries on per-minute limits and overload."""
         try:
             for wait in (*self.RETRY_WAITS_S, None):
                 resp = httpx.post(
@@ -179,26 +335,95 @@ class GeminiProvider:
             ) from exc
         except httpx.HTTPError as exc:
             raise LLMError(f"gemini: {type(exc).__name__}: {exc}") from exc
-        data = resp.json()
-        try:
-            parts = data["candidates"][0]["content"]["parts"]
-            text = "".join(p.get("text", "") for p in parts).strip()
-        except (KeyError, IndexError):
-            text = ""
-        if not text:
-            reason = (data.get("candidates") or [{}])[0].get("finishReason", "no candidates")
-            raise LLMError(f"gemini: empty answer ({reason})")
+        return resp.json()
+
+    def _usage(self, data: dict) -> tuple[int, int, float]:
         usage = data.get("usageMetadata", {})
         tin = usage.get("promptTokenCount", 0)
         tout = usage.get("candidatesTokenCount", 0) + usage.get("thoughtsTokenCount", 0)
-        return LLMResult(
+        return tin, tout, (tin * self.price_in + tout * self.price_out) / 1_000_000
+
+    # Gemini 3 rejects a replayed function call without its signature. Calls made by another
+    # provider (after a fallback) have none; Google documents this value for that case.
+    DUMMY_SIGNATURE = "skip_thought_signature_validator"
+
+    @classmethod
+    def _contents(cls, messages: list[dict]) -> list[dict]:
+        contents: list[dict] = []
+        for m in messages:
+            if m["role"] == "assistant":
+                parts: list[dict] = [{"text": m["content"]}] if m.get("content") else []
+                for c in m.get("tool_calls") or []:
+                    call: dict = {"name": c.name, "args": c.args}
+                    if c.id and not c.id.startswith("call_"):
+                        call["id"] = c.id
+                    sig = c.signature or cls.DUMMY_SIGNATURE
+                    parts.append({"functionCall": call, "thoughtSignature": sig})
+                contents.append({"role": "model", "parts": parts})
+            elif m["role"] == "tool":
+                resp: dict = {"name": m["name"], "response": {"result": m["content"]}}
+                if m.get("id") and not m["id"].startswith("call_"):
+                    resp["id"] = m["id"]
+                part = {"functionResponse": resp}
+                # All results of one model turn go back together in a single user turn.
+                prev = contents[-1] if contents else None
+                if prev and prev["role"] == "user" and "functionResponse" in prev["parts"][0]:
+                    prev["parts"].append(part)
+                else:
+                    contents.append({"role": "user", "parts": [part]})
+            else:
+                contents.append({"role": "user", "parts": [{"text": m["content"]}]})
+        return contents
+
+    def generate_with_tools(
+        self, system: str, messages: list[dict], tools: list[ToolSpec]
+    ) -> ToolReply:
+        t0 = time.perf_counter()
+        decls = []
+        for t in tools:
+            d: dict = {"name": t.name, "description": t.description}
+            if t.parameters and t.parameters.get("properties"):
+                d["parameters"] = t.parameters
+            decls.append(d)
+        body = {
+            "systemInstruction": {"parts": [{"text": system}]},
+            "contents": self._contents(messages),
+            "tools": [{"functionDeclarations": decls}],
+            "generationConfig": {"temperature": self.temperature},
+        }
+        data = self._post(body)
+        try:
+            parts = data["candidates"][0]["content"]["parts"]
+        except (KeyError, IndexError):
+            parts = []
+        texts, calls = [], []
+        for i, part in enumerate(parts):
+            if "functionCall" in part:
+                fc = part["functionCall"]
+                calls.append(
+                    ToolCall(
+                        fc.get("name", ""),
+                        fc.get("args") or {},
+                        fc.get("id") or f"call_{i}",
+                        part.get("thoughtSignature"),
+                    )
+                )
+            elif part.get("text") and not part.get("thought"):
+                texts.append(part["text"])
+        text = "".join(texts).strip()
+        if not text and not calls:
+            reason = (data.get("candidates") or [{}])[0].get("finishReason", "no candidates")
+            raise LLMError(f"gemini: empty answer ({reason})")
+        tin, tout, cost = self._usage(data)
+        return ToolReply(
             text=text,
+            tool_calls=calls,
             provider=self.name,
             model=self.model,
             input_tokens=tin,
             output_tokens=tout,
             latency_ms=(time.perf_counter() - t0) * 1000,
-            cost_usd=(tin * self.price_in + tout * self.price_out) / 1_000_000,
+            cost_usd=cost,
         )
 
     STREAM_URL = (
@@ -246,8 +471,7 @@ class GeminiProvider:
         text = "".join(parts).strip()
         if not text:
             raise LLMError("gemini: empty answer")
-        tin = usage.get("promptTokenCount", 0)
-        tout = usage.get("candidatesTokenCount", 0) + usage.get("thoughtsTokenCount", 0)
+        tin, tout, cost = self._usage({"usageMetadata": usage})
         yield LLMResult(
             text=text,
             provider=self.name,
@@ -255,7 +479,7 @@ class GeminiProvider:
             input_tokens=tin,
             output_tokens=tout,
             latency_ms=(time.perf_counter() - t0) * 1000,
-            cost_usd=(tin * self.price_in + tout * self.price_out) / 1_000_000,
+            cost_usd=cost,
         )
 
 
@@ -279,6 +503,20 @@ class FallbackProvider:
                 continue
             result.errors = errors
             return result
+        raise LLMError("all providers failed: " + " | ".join(errors))
+
+    def generate_with_tools(
+        self, system: str, messages: list[dict], tools: list[ToolSpec]
+    ) -> ToolReply:
+        errors: list[str] = []
+        for p in self.providers:
+            try:
+                reply = p.generate_with_tools(system, messages, tools)
+            except LLMError as exc:
+                errors.append(str(exc))
+                continue
+            reply.errors = errors
+            return reply
         raise LLMError("all providers failed: " + " | ".join(errors))
 
     def stream(self, system: str, user: str) -> Iterator[str | LLMResult]:
@@ -314,6 +552,9 @@ def build_provider(settings: Settings, only: str | None = None) -> FallbackProvi
                     settings.ollama_model,
                     settings.llm_timeout_s,
                     settings.llm_temperature,
+                    settings.ollama_keep_alive,
+                    settings.ollama_num_ctx,
+                    settings.ollama_num_predict,
                 )
             )
         elif n == "gemini" and settings.gemini_api_key:

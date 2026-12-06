@@ -53,7 +53,13 @@ function fmt(v: number | undefined, kind: Fmt): string {
 
 function setup(r: EvalRun): string {
   const c = r.config
-  const parts = [c.retrieval, c.chunk_config, c.k ? `k=${c.k}` : null, c.rerank ? 'rerank' : null]
+  const parts = [
+    c.retrieval,
+    c.chunk_config,
+    c.k ? `k=${c.k}` : null,
+    c.rerank ? 'rerank' : null,
+    c.agent ? 'agent' : null,
+  ]
   if (c.llm_model) parts.push(String(c.llm_model))
   return parts.filter(Boolean).join(' · ')
 }

@@ -3,6 +3,7 @@ import { computed, nextTick, ref, watch } from 'vue'
 import AnswerText from '../components/AnswerText.vue'
 import SettingsBar from '../components/SettingsBar.vue'
 import SourcesPanel from '../components/SourcesPanel.vue'
+import { describeStep } from '../lib/steps'
 import { useChatStore, type Turn } from '../stores/chat'
 
 const chat = useChatStore()
@@ -38,7 +39,9 @@ function meta(t: Turn): string {
   if (r.cached) return `cached · ${r.timings_ms.cache ?? 0} ms`
   if (r.guardrail) return `refused before the LLM · ${Math.round(r.timings_ms.total ?? 0)} ms`
   const secs = ((r.timings_ms.total ?? 0) / 1000).toFixed(1)
-  return `${r.model} · ${secs} s · ${r.input_tokens + r.output_tokens} tokens`
+  const tools = r.steps?.filter((s) => s.llm_call > 0).length
+  const agent = r.steps?.length ? ` · agent, ${tools} tool call${tools === 1 ? '' : 's'}` : ''
+  return `${r.model} · ${secs} s · ${r.input_tokens + r.output_tokens} tokens${agent}`
 }
 
 // Keep the newest text in view while it streams.
@@ -73,8 +76,13 @@ watch(
           @click="chat.select(t.id)"
         >
           <p class="question">{{ t.question }}</p>
+          <ol v-if="t.steps.length" class="steps" aria-label="Agent steps">
+            <li v-for="(s, i) in t.steps" :key="i">{{ describeStep(s) }}</li>
+          </ol>
           <div class="reply">
-            <p v-if="t.status === 'retrieving'" class="status">Searching the book…</p>
+            <p v-if="t.status === 'retrieving'" class="status">
+              {{ t.steps.length ? 'Thinking…' : 'Searching the book…' }}
+            </p>
             <AnswerText
               v-else-if="t.answer"
               :answer="t.answer"
@@ -84,7 +92,10 @@ watch(
             />
             <p v-else-if="t.status === 'streaming'" class="status">Writing…</p>
             <p v-if="t.error" class="error">{{ t.error }}</p>
-            <p v-if="t.result?.refused" class="note">
+            <p v-if="t.result?.step_limit_hit" class="note">
+              Not answered: the agent was still searching when it hit its step limit.
+            </p>
+            <p v-else-if="t.result?.refused" class="note">
               Not covered by this book{{ t.result.guardrail ? ' (off-topic)' : '' }}.
             </p>
             <p v-if="t.status === 'done'" class="meta">{{ meta(t) }}</p>
@@ -184,6 +195,16 @@ watch(
 .question {
   margin: 0 0 0.5rem;
   font-weight: 600;
+}
+.steps {
+  margin: 0 0 0.5rem;
+  padding: 0;
+  list-style: none;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+.steps li {
+  margin: 0.15rem 0;
 }
 .status,
 .meta,
