@@ -130,6 +130,10 @@ class Toolbox:
                 return ToolOutcome(hits=hits, args=argd)
             return ToolOutcome(text=format_chapters(self.chapters()), args=argd)
         except Exception as exc:  # noqa: BLE001 - a DB hiccup is reported to the LLM, not raised
+            from api.debug import no_catch
+
+            if no_catch():
+                raise
             return ToolOutcome(error=f"{call.name} failed: {type(exc).__name__}", args=argd)
 
 

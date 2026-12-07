@@ -1,5 +1,6 @@
 """Retrieval as the API and eval use it: hybrid/vector/keyword search, then optional reranking."""
 
+import logging
 import time
 
 import numpy as np
@@ -7,6 +8,8 @@ from psycopg_pool import ConnectionPool
 
 from api.config import Settings
 from api.rag.retrieve import Hit, Mode, search_pool
+
+log = logging.getLogger(__name__)
 
 
 def retrieve(
@@ -36,6 +39,19 @@ def retrieve(
         hits = get_reranker().rerank(text, hits, k)
     t2 = time.perf_counter()
 
+    log.debug(
+        "retrieve  mode=%s chunks=%s k=%d candidates/method=%d rerank=%s  query=%r"
+        "  -> %d hits  search %.0f ms%s",
+        mode,
+        settings.chunk_config,
+        k,
+        settings.retrieval_candidates,
+        rerank,
+        text,
+        len(hits),
+        (t1 - t0) * 1000,
+        f", rerank {(t2 - t1) * 1000:.0f} ms" if rerank else "",
+    )
     if timings is not None:
         timings["search"] = round((t1 - t0) * 1000, 1)
         if rerank:

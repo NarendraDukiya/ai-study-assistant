@@ -27,6 +27,8 @@ docker compose up -d          # local Postgres + pgvector (or set DATABASE_URL t
 uv sync                       # Python deps
 uv run python -m api.rag.ingest data/pdfs --book "NCERT Physics Class XI Part I"
 uv run uvicorn api.main:app --reload
+# or, for development: step-by-step request logs and errors raised with tracebacks
+uv run python -m api.serve --debug     # --trace (logs) + --no-catch (no fallback/swallowed errors)
 # open http://localhost:8000/docs  ·  /health/db  ·  /search?q=what+is+escape+velocity
 ```
 

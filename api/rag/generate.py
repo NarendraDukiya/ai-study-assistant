@@ -14,6 +14,7 @@ Neutral messages (after the system prompt):
 """
 
 import json
+import logging
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -22,6 +23,34 @@ from typing import Protocol
 import httpx
 
 from api.config import Settings
+from api.debug import no_catch
+
+log = logging.getLogger(__name__)
+
+
+def _pid(p) -> str:
+    return f"{p.name}:{getattr(p, 'model', '')}"
+
+
+def _failed(p, exc: Exception, rest: int) -> None:
+    """A provider failed: raise it in no-catch mode, else log and let the chain move on."""
+    if no_catch():
+        log.error("%s failed and --no-catch is on: not falling back", _pid(p))
+        raise exc
+    log.warning(
+        "%s failed: %s  -> %s", _pid(p), exc, "trying next provider" if rest else "none left"
+    )
+
+
+def _ok(p, r) -> None:
+    log.debug(
+        "%s ok  in=%s out=%s tokens  %.0f ms  cost=$%.6f",
+        _pid(p),
+        r.input_tokens,
+        r.output_tokens,
+        r.latency_ms,
+        r.cost_usd,
+    )
 
 
 class LLMError(Exception):
@@ -495,12 +524,15 @@ class FallbackProvider:
 
     def generate(self, system: str, user: str) -> LLMResult:
         errors: list[str] = []
-        for p in self.providers:
+        for i, p in enumerate(self.providers):
+            log.debug("LLM try %d/%d: %s (generate)", i + 1, len(self.providers), _pid(p))
             try:
                 result = p.generate(system, user)
             except LLMError as exc:
+                _failed(p, exc, len(self.providers) - i - 1)
                 errors.append(str(exc))
                 continue
+            _ok(p, result)
             result.errors = errors
             return result
         raise LLMError("all providers failed: " + " | ".join(errors))
@@ -509,12 +541,25 @@ class FallbackProvider:
         self, system: str, messages: list[dict], tools: list[ToolSpec]
     ) -> ToolReply:
         errors: list[str] = []
-        for p in self.providers:
+        for i, p in enumerate(self.providers):
+            log.debug(
+                "LLM try %d/%d: %s (tools, %d messages)",
+                i + 1,
+                len(self.providers),
+                _pid(p),
+                len(messages),
+            )
             try:
                 reply = p.generate_with_tools(system, messages, tools)
             except LLMError as exc:
+                _failed(p, exc, len(self.providers) - i - 1)
                 errors.append(str(exc))
                 continue
+            log.debug(
+                "%s replied: %s",
+                _pid(p),
+                [f"{c.name}({c.args})" for c in reply.tool_calls] or f"text: {reply.text[:200]!r}",
+            )
             reply.errors = errors
             return reply
         raise LLMError("all providers failed: " + " | ".join(errors))
@@ -523,19 +568,29 @@ class FallbackProvider:
         """Fall back only if a provider fails before sending any text; a failure mid-answer
         can't be hidden from a client that already shows half of it, so it propagates."""
         errors: list[str] = []
-        for p in self.providers:
+        for i, p in enumerate(self.providers):
+            log.debug("LLM try %d/%d: %s (stream)", i + 1, len(self.providers), _pid(p))
             started = False
+            t0 = time.perf_counter()
             try:
                 for item in p.stream(system, user):
                     if isinstance(item, LLMResult):
                         item.errors = errors
-                    else:
+                        _ok(p, item)
+                    elif not started:
                         started = True
+                        log.debug(
+                            "%s first token after %.0f ms",
+                            _pid(p),
+                            (time.perf_counter() - t0) * 1000,
+                        )
                     yield item
                 return
             except LLMError as exc:
                 if started:
+                    log.error("%s failed mid-answer (can't fall back): %s", _pid(p), exc)
                     raise
+                _failed(p, exc, len(self.providers) - i - 1)
                 errors.append(str(exc))
         raise LLMError("all providers failed: " + " | ".join(errors))
 

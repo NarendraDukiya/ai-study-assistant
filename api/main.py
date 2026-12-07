@@ -1,13 +1,20 @@
+import contextlib
+import json
 import logging
 import threading
+import time
+import traceback
+import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 
 from api.config import get_settings
 from api.db import ensure_schema, get_pool
+from api.debug import no_catch, request_id, setup_logging, tracing
 from api.routes import admin, ask, health, search
 
+setup_logging()
 log = logging.getLogger(__name__)
 
 
@@ -28,6 +35,9 @@ def _warm_ollama(settings) -> None:
         p.warmup(SYSTEM_PROMPT)
         log.info("ollama warm: %s", settings.ollama_model)
     except LLMError as exc:
+        if no_catch():
+            log.error("ollama warm-up failed:\n%s", traceback.format_exc())
+            return  # a background thread: raising would only kill the thread
         log.warning("%s (answers will fall back if Ollama stays down)", exc)
 
 
@@ -56,6 +66,58 @@ app.include_router(health.router)
 app.include_router(search.router)
 app.include_router(ask.router)
 app.include_router(admin.router)
+
+
+@app.middleware("http")
+async def trace_requests(request: Request, call_next):
+    """With DEBUG_TRACE: one line in (method, path, query, body) and one out (route, handler,
+    status, time), every pipeline log line in between tagged with the same request id."""
+    rid = uuid.uuid4().hex[:6]
+    token = request_id.set(rid)
+    t0 = time.perf_counter()
+    try:
+        if tracing():
+            body = (await request.body()).decode("utf-8", "replace")
+            if body:
+                with contextlib.suppress(ValueError):  # compact JSON; other bodies as-is
+                    body = json.dumps(json.loads(body), ensure_ascii=False)
+            log.debug(
+                "--> %s %s%s%s",
+                request.method,
+                request.url.path,
+                f"?{request.url.query}" if request.url.query else "",
+                f"  body={body[:1000]}" if body else "",
+            )
+        try:
+            response = await call_next(request)
+        except Exception:
+            log.error(
+                "!!! %s %s raised after %.0f ms:\n%s",
+                request.method,
+                request.url.path,
+                (time.perf_counter() - t0) * 1000,
+                traceback.format_exc(),
+            )
+            raise
+        if tracing():
+            route = request.scope.get("route")
+            endpoint = request.scope.get("endpoint")
+            handler = f"{endpoint.__module__}.{endpoint.__name__}" if endpoint else "-"
+            log.debug(
+                "<-- %s %s  route=%s handler=%s status=%s %.0f ms%s",
+                request.method,
+                request.url.path,
+                getattr(route, "path", "-"),
+                handler,
+                response.status_code,
+                (time.perf_counter() - t0) * 1000,
+                "  (streaming: body still being sent)"
+                if response.headers.get("content-type", "").startswith("text/event-stream")
+                else "",
+            )
+        return response
+    finally:
+        request_id.reset(token)
 
 
 @app.get("/")

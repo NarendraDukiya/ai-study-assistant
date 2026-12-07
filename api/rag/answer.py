@@ -4,6 +4,7 @@ Split into prepare() and finish() so the blocking /ask and the streaming /ask/st
 everything except how the LLM is called.
 """
 
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -17,10 +18,14 @@ from api.rag.prompt import (
     SYSTEM_PROMPT,
     Citation,
     build_user_prompt,
+    format_chapter,
+    format_pages,
     is_refusal,
     parse_citations,
 )
 from api.rag.retrieve import Hit
+
+log = logging.getLogger(__name__)
 
 RetrieveFn = Callable[[np.ndarray], list[Hit]]  # query vector -> top chunks
 
@@ -86,13 +91,44 @@ def prepare(
     t1 = time.perf_counter()
     hits = retrieve(qvec)
     t2 = time.perf_counter()
-    return Prepared(
+    p = Prepared(
         question=question,
         hits=hits,
         user_prompt=build_user_prompt(question, hits),
         timings_ms={"embed": _ms(t0, t1), "retrieve": _ms(t1, t2)},
         blocked=guardrail_check(hits, guardrail_min_cosine),
         t_start=t0,
+    )
+    if log.isEnabledFor(logging.DEBUG):
+        _trace_prepared(p, guardrail_min_cosine)
+    return p
+
+
+def _trace_prepared(p: Prepared, min_cosine: float) -> None:
+    log.debug("embed  %.0f ms  retrieve %.0f ms", p.timings_ms["embed"], p.timings_ms["retrieve"])
+    for i, h in enumerate(p.hits, start=1):
+        cos = f"{h.cosine:.3f}" if h.cosine is not None else "  -  "
+        log.debug(
+            "  S%-2d chunk=%-5d score=%.4f cosine=%s p.%s  %s | %s",
+            i,
+            h.chunk_id,
+            h.score,
+            cos,
+            format_pages(h.page_start, h.page_end),
+            format_chapter(h)[:40],
+            " ".join(h.text.split())[:80],
+        )
+    cosines = [h.cosine for h in p.hits if h.cosine is not None]
+    best = f"{max(cosines):.3f}" if cosines else "n/a"
+    if p.blocked:
+        log.debug("guardrail BLOCK (no LLM call): %s", p.blocked)
+    else:
+        log.debug("guardrail pass  best cosine=%s >= %s", best, min_cosine)
+    log.debug(
+        "prompt  %d words, %d chars\n----- user prompt -----\n%s\n-----------------------",
+        len(p.user_prompt.split()),
+        len(p.user_prompt),
+        p.user_prompt,
     )
 
 
@@ -108,6 +144,20 @@ def finish(p: Prepared, result: LLMResult | None, llm_ms: float = 0.0) -> Answer
     else:
         text = result.text
         citations, invalid = parse_citations(text, p.hits)
+    if result is not None:
+        log.debug(
+            "answer from %s:%s\n----- answer -----\n%s\n------------------",
+            result.provider,
+            result.model,
+            result.text,
+        )
+    log.debug(
+        "finish  refused=%s citations=%s invalid=%s timings=%s",
+        text == REFUSAL,
+        [f"{c.label}->p.{c.pages}" for c in citations],
+        invalid,
+        timings,
+    )
 
     return Answer(
         question=p.question,

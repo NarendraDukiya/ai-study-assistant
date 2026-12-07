@@ -9,6 +9,7 @@ list chapters) instead of one call; everything around it is the same.
 
 import hashlib
 import json
+import logging
 import time
 from collections.abc import Iterator
 from typing import Literal
@@ -19,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from api.config import Settings, get_settings
 from api.db import get_pool
+from api.debug import no_catch
 from api.rag.agent import AgentStep, StepStarted, run_agent, run_agent_iter
 from api.rag.answer import Answer, Prepared, finish, prepare
 from api.rag.cache import cache_get, cache_key, cache_put, log_request
@@ -31,6 +33,7 @@ from api.rag.tools import Toolbox, fetch_chapters, fetch_page
 from api.ratelimit import rate_limit
 
 router = APIRouter(tags=["ask"])
+log = logging.getLogger(__name__)
 
 
 class AskRequest(BaseModel):
@@ -161,6 +164,17 @@ class Context:
             llm=llm_id,
             **extra,
         )
+        log.debug(
+            "ask  question=%r agent=%s k=%d mode=%s rerank=%s chunks=%s providers=%s use_cache=%s",
+            req.question,
+            req.agent,
+            self.k,
+            self.mode,
+            self.rerank,
+            settings.chunk_config,
+            " > ".join(llm_id),
+            req.use_cache and settings.cache_enabled,
+        )
 
     def cached(self) -> AskResponse | None:
         if not (self.settings.cache_enabled and self.req.use_cache):
@@ -251,6 +265,8 @@ def ask(req: AskRequest) -> AskResponse:
             a = finish(p, result, (time.perf_counter() - t) * 1000)
     except LLMError as exc:
         ctx.log_error("/ask", str(exc))
+        if no_catch():
+            raise
         raise HTTPException(503, str(exc)) from exc
 
     resp = to_response(a)

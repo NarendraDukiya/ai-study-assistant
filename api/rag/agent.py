@@ -9,6 +9,7 @@ final answer's citations are parsed exactly like plain RAG's. A cap on the words
 sent back keeps prompts small for a CPU-bound local model.
 """
 
+import logging
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -19,6 +20,8 @@ from api.rag.generate import LLMProvider, ToolReply
 from api.rag.prompt import AGENT_SYSTEM_PROMPT, REFUSAL, format_source, is_refusal, parse_citations
 from api.rag.retrieve import Hit
 from api.rag.tools import SEARCH_DEFAULT_K, TOOLS, Toolbox, ToolOutcome
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -145,6 +148,15 @@ def run_agent_iter(
                 step.chunk_ids = [h.chunk_id for h in out.hits]
                 step.labels, content = _tool_message(sources, out)
                 tools_ms += out.ms
+            log.debug(
+                "agent step (LLM call %d) %s(%s) -> %s%s  %.0f ms",
+                call_no,
+                step.tool,
+                step.args,
+                f"error: {step.error}" if step.error else f"labels {step.labels}",
+                " [skipped: source limit]" if step.skipped else "",
+                step.ms,
+            )
             messages.append({"role": "tool", "name": call.name, "id": call.id, "content": content})
             steps.append(step)
             yield step

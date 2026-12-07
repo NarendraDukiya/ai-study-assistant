@@ -30,6 +30,10 @@ def ensure_schema(pool: ConnectionPool) -> None:
         with pool.connection(timeout=10) as conn:
             apply_schema(conn)
     except Exception as exc:  # noqa: BLE001
+        from api.debug import no_catch
+
+        if no_catch():
+            raise
         log.warning("could not apply schema at startup: %s", exc)
 
 

@@ -7,6 +7,9 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     app_name: str = "AI Study Assistant"
+    # Developer switches (api/debug.py; `python -m api.serve --debug` turns both on).
+    debug_trace: bool = False  # log every step of every request to the terminal
+    debug_raise: bool = False  # don't catch-and-continue: raise errors with a full traceback
     database_url: str = "postgresql://study:study@localhost:5432/study"
 
     # Retrieval

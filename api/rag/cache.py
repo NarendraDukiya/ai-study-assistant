@@ -12,6 +12,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
 from api.config import Settings
+from api.debug import no_catch
 from api.rag.prompt import SYSTEM_PROMPT
 
 log = logging.getLogger(__name__)
@@ -42,8 +43,11 @@ def cache_get(pool: ConnectionPool, key: str) -> dict | None:
                 "UPDATE answer_cache SET hits = hits + 1 WHERE key = %s RETURNING response",
                 (key,),
             ).fetchone()
+        log.debug("cache %s  key=%s", "HIT" if row else "miss", key[:12])
         return row[0] if row else None
     except Exception as exc:  # noqa: BLE001 - cache must never break answering
+        if no_catch():
+            raise
         log.warning("cache read failed: %s", exc)
         return None
 
@@ -56,7 +60,10 @@ def cache_put(pool: ConnectionPool, key: str, response: dict) -> None:
                    ON CONFLICT (key) DO UPDATE SET response = EXCLUDED.response""",
                 (key, Jsonb(response)),
             )
+        log.debug("cache stored  key=%s", key[:12])
     except Exception as exc:  # noqa: BLE001
+        if no_catch():
+            raise
         log.warning("cache write failed: %s", exc)
 
 
@@ -71,5 +78,8 @@ def log_request(pool: ConnectionPool, endpoint: str, question: str, **fields) ->
     try:
         with pool.connection() as conn:
             conn.execute(sql, values)
+        log.debug("request_log row written  endpoint=%s error=%s", endpoint, fields.get("error"))
     except Exception as exc:  # noqa: BLE001
+        if no_catch():
+            raise
         log.warning("request log write failed: %s", exc)
